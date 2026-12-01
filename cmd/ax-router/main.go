@@ -66,6 +66,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	cfg.Version, cfg.BuildInfo = version, versionLine()
 	srv, err := server.New(cfg)
 	if err != nil {
 		log.Fatalf("init: %v", err)

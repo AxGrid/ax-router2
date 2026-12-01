@@ -90,6 +90,11 @@ export default function App() {
               ax-router
             </h1>
             <span className="pill-off">{state.baseDomain}</span>
+            {state.version && (
+              <span className="font-mono text-xs text-fg-muted" title={state.buildInfo}>
+                {/^\d/.test(state.version) ? `v${state.version}` : state.version}
+              </span>
+            )}
           </div>
           <p className="mt-2 font-mono text-xs text-fg-muted">
             uptime {formatDurationShort(state.nowMs - state.startedAtMs)} ·{' '}

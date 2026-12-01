@@ -58,6 +58,10 @@ type Config struct {
 	// spoof their address.
 	TrustForwarded bool
 
+	// Version and BuildInfo are shown on the dashboard; set by main.
+	Version   string
+	BuildInfo string
+
 	// TLS settings.
 	TLS TLSConfig
 }

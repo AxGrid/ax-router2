@@ -32,6 +32,8 @@ export interface CertState {
 
 export interface State {
   baseDomain: string;
+  version?: string;
+  buildInfo?: string;
   startedAtMs: number;
   nowMs: number;
   services: Service[];

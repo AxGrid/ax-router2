@@ -118,6 +118,8 @@ func (a *adminHandler) serveTokens(w http.ResponseWriter, r *http.Request) {
 // State is the full dashboard snapshot.
 type State struct {
 	BaseDomain   string                   `json:"baseDomain"`
+	Version      string                   `json:"version,omitempty"`
+	BuildInfo    string                   `json:"buildInfo,omitempty"`
 	StartedAtMs  int64                    `json:"startedAtMs"`
 	Now          int64                    `json:"nowMs"`
 	Services     []StatsSnapshot          `json:"services"`
@@ -132,6 +134,8 @@ func (a *adminHandler) snapshot() State {
 	count, last, lastErr := a.tokens.Snapshot()
 	st := State{
 		BaseDomain:  a.cfg.BaseDomain,
+		Version:     a.cfg.Version,
+		BuildInfo:   a.cfg.BuildInfo,
 		StartedAtMs: a.startedAt.UnixMilli(),
 		Now:         time.Now().UnixMilli(),
 		Services:    a.registry.stats.SnapshotAll(),
