@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -30,7 +31,8 @@ type Server struct {
 
 	tls      *tls.Config
 	autocert *autocert.Manager
-	dnsACME  *dnsACME // non-nil only in TLSDNS mode
+	dnsACME  *dnsACME      // non-nil only in TLSDNS mode
+	wildcard *wildcardZone // nil unless AXR_TLS_WILDCARD
 
 	mu          sync.Mutex
 	listeners   []net.Listener
@@ -40,6 +42,13 @@ type Server struct {
 func New(cfg *Config) (*Server, error) {
 	registry := NewRegistry(cfg.ReconnectGrace)
 	tokens := newTokenStore(cfg.Tokens, cfg.TokensFile)
+	// Revoking a token also drops the clients connected with it.
+	tokens.onReload = func() {
+		registry.CloseIf(func(s *Session) bool {
+			bound, ok := tokens.Lookup(s.Token)
+			return !ok || (bound != "*" && bound != s.Name)
+		})
+	}
 
 	tlsCfg, mgr, dnsMgr, err := buildTLS(cfg, registry)
 	if err != nil {
@@ -51,10 +60,19 @@ func New(cfg *Config) (*Server, error) {
 	case mgr != nil:
 		certs = newCertIssuer(mgr, nil)
 	case dnsMgr != nil:
-		certs = newCertIssuer(nil, dnsMgr.cfg)
+		certs = newCertIssuer(nil, dnsMgr.managedCfg)
+		certs.covered = dnsMgr.covers
 	}
 
-	admin, err := newAdminHandler(cfg, registry, tokens, certs)
+	wildcard, err := newWildcardZone(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if wildcard != nil && tlsCfg != nil {
+		tlsCfg = wildcard.wrapTLS(tlsCfg)
+	}
+
+	admin, err := newAdminHandler(cfg, registry, tokens, certs, wildcard)
 	if err != nil {
 		return nil, err
 	}
@@ -67,6 +85,7 @@ func New(cfg *Config) (*Server, error) {
 		tls:      tlsCfg,
 		autocert: mgr,
 		dnsACME:  dnsMgr,
+		wildcard: wildcard,
 	}, nil
 }
 
@@ -81,6 +100,13 @@ func (s *Server) Run(ctx context.Context) error {
 		if err := s.dnsACME.start(ctx); err != nil {
 			return fmt.Errorf("dns acme start: %w", err)
 		}
+	}
+
+	if s.wildcard != nil {
+		if err := s.wildcard.start(ctx); err != nil {
+			return fmt.Errorf("wildcard cert start: %w", err)
+		}
+		log.Printf("ax-router: wildcard zone %s enabled", s.wildcard.certName())
 	}
 
 	// Token hot-reload watcher.
@@ -99,6 +125,7 @@ func (s *Server) Run(ctx context.Context) error {
 	httpSrv := &http.Server{
 		Handler:           s.buildHTTPHandler(pubMux),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 	s.trackServer(httpSrv)
 	go func() { errc <- httpSrv.Serve(pubLn) }()
@@ -113,6 +140,7 @@ func (s *Server) Run(ctx context.Context) error {
 		tlsSrv := &http.Server{
 			Handler:           pubMux,
 			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
 		}
 		s.trackServer(tlsSrv)
 		go func() { errc <- tlsSrv.Serve(tlsLn) }()
@@ -216,7 +244,11 @@ func (s *Server) httpsRedirector(fallback http.Handler) http.Handler {
 		host := stripPort(r.Host)
 		base := strings.ToLower(s.cfg.BaseDomain)
 
-		if s.certs != nil &&
+		if s.wildcard != nil && s.wildcard.contains(host) {
+			if s.wildcard.certs.renderIssuingPage(w, r, s.wildcard.certName()) {
+				return
+			}
+		} else if s.certs != nil &&
 			!strings.EqualFold(host, base) &&
 			!strings.EqualFold(host, "www."+base) {
 			if service := extractService(host, base); service != "" {
@@ -262,7 +294,7 @@ func (s *Server) publicHandler() http.Handler {
 			return
 		}
 
-		service := extractService(host, base)
+		service := s.serviceKey(host)
 		if service == "" {
 			http.Error(w, "unknown host", http.StatusNotFound)
 			return
@@ -272,7 +304,10 @@ func (s *Server) publicHandler() http.Handler {
 		// request and show the loading page. The state is keyed on the
 		// bare service host (<service>.<base>); deeper subdomains share it
 		// since they hit the same cert in autocert mode.
-		if s.certs != nil {
+		// The wildcard zone is exempt: one shared cert failing must not take
+		// plain HTTP down for every service in it.
+		inZone := s.wildcard != nil && s.wildcard.contains(host)
+		if s.certs != nil && !inZone {
 			if s.certs.renderIssuingPage(w, r, service+"."+base) {
 				return
 			}
@@ -285,11 +320,7 @@ func (s *Server) publicHandler() http.Handler {
 			http.Error(w, "service unavailable", http.StatusBadGateway)
 			return
 		}
-		if isUpgrade(r) {
-			forwardUpgrade(w, r, sess)
-			return
-		}
-		forwardHTTP(w, r, sess)
+		forward(w, r, sess, s.cfg.TrustForwarded)
 	})
 }
 
@@ -317,6 +348,11 @@ var serviceNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
 
 func (s *Server) handleControl(conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	conn, err := s.acceptControlTLS(conn)
+	if err != nil {
+		log.Printf("control: %v", err)
+		return
+	}
 	hello, err := protocol.ReadHello(conn)
 	if err != nil {
 		log.Printf("control: bad handshake from %s: %v", conn.RemoteAddr(), err)
@@ -354,32 +390,93 @@ func (s *Server) handleControl(conn net.Conn) {
 		}
 	}
 
-	if err := protocol.WriteAck(conn, protocol.StatusOK, protocol.Ack{Service: service}); err != nil {
+	if s.wildcard != nil && service == s.wildcard.reserved {
+		_ = protocol.WriteAck(conn, protocol.StatusBadRequest, protocol.Ack{
+			Error: "service name " + service + " is reserved for the wildcard zone",
+		})
+		_ = conn.Close()
+		return
+	}
+
+	// key identifies the registry slot: the bare name for regular services,
+	// the full host for wildcard-zone ones.
+	base := strings.ToLower(s.cfg.BaseDomain)
+	key, host := service, service+"."+base
+	if hello.Wildcard {
+		if s.wildcard == nil {
+			_ = protocol.WriteAck(conn, protocol.StatusBadRequest, protocol.Ack{
+				Error: "wildcard zone is not enabled on this server (AXR_TLS_WILDCARD)",
+			})
+			_ = conn.Close()
+			return
+		}
+		host = s.wildcard.hostFor(service)
+		key = host
+	}
+
+	if err := protocol.WriteAck(conn, protocol.StatusOK, protocol.Ack{Service: service, Host: host, Wildcard: hello.Wildcard}); err != nil {
 		_ = conn.Close()
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
 
-	sess, err := newSession(service, hello.Token, conn)
+	sess, err := newSession(key, hello.Token, conn)
 	if err != nil {
 		log.Printf("control: yamux init failed: %v", err)
 		_ = conn.Close()
 		return
 	}
+	sess.Name = service
 	s.registry.Register(sess)
-	log.Printf("control: %s registered service=%q", conn.RemoteAddr(), service)
+	log.Printf("control: %s registered service=%q client=%q", conn.RemoteAddr(), key, hello.Version)
 
 	// Pre-warm an ACME certificate for the bare service host so users hitting
 	// HTTPS see normal flow instead of a stalled handshake.
-	if s.certs != nil {
-		s.certs.Issue(service + "." + strings.ToLower(s.cfg.BaseDomain))
+	// Wildcard-zone hosts already share a managed cert.
+	if s.certs != nil && !hello.Wildcard {
+		s.certs.Issue(host)
 	}
 
 	go sess.watch()
 
 	<-sess.Closed()
 	s.registry.Unregister(sess)
-	log.Printf("control: %s disconnected service=%q", conn.RemoteAddr(), service)
+	log.Printf("control: %s disconnected service=%q", conn.RemoteAddr(), key)
+}
+
+// acceptControlTLS lets clients use TLS or plaintext on the same control port,
+// told apart by the first byte (0x16 = TLS handshake record). It closes conn on
+// error.
+func (s *Server) acceptControlTLS(conn net.Conn) (net.Conn, error) {
+	first := make([]byte, 1)
+	if _, err := io.ReadFull(conn, first); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("bad handshake from %s: %w", conn.RemoteAddr(), err)
+	}
+	pc := &prefixConn{Conn: conn, prefix: first}
+	if first[0] != 0x16 {
+		return pc, nil
+	}
+	if s.tls == nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("TLS client from %s but AXR_TLS_MODE is off", conn.RemoteAddr())
+	}
+	return tls.Server(pc, s.tls), nil
+}
+
+// prefixConn replays bytes already consumed from the connection.
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
 }
 
 // serveHealth answers liveness/readiness probes. 200 "ok\n" is the normal
@@ -401,6 +498,19 @@ func stripPort(host string) string {
 		return host[:i]
 	}
 	return host
+}
+
+// serviceKey maps a request host to its registry key: the full host for the
+// wildcard zone, the bare service name otherwise. "" means unknown host.
+func (s *Server) serviceKey(host string) string {
+	if s.wildcard != nil && s.wildcard.contains(host) {
+		name := extractService(host, s.wildcard.domain)
+		if name == "" {
+			return ""
+		}
+		return s.wildcard.hostFor(name)
+	}
+	return extractService(host, s.cfg.BaseDomain)
 }
 
 // extractService pulls the service-name label out of a Host header.

@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 )
 
@@ -66,8 +65,8 @@ func (pc *ProxyClient) Serve(stream net.Conn) {
 	}
 
 	addr := pc.target.Host
-	if !strings.Contains(addr, ":") {
-		addr += ":" + defaultPort(pc.target.Scheme)
+	if pc.target.Port() == "" {
+		addr = net.JoinHostPort(pc.target.Hostname(), defaultPort(pc.target.Scheme))
 	}
 
 	var conn net.Conn
@@ -88,38 +87,30 @@ func (pc *ProxyClient) Serve(stream net.Conn) {
 	if pc.HostRewrite {
 		req.Host = pc.target.Host
 	}
-	// We use one stream per request, no keep-alive needed on the upstream.
-	req.Header.Set("Connection", "close")
-	req.Close = true
-
-	if err := req.Write(conn); err != nil {
-		pc.log.Printf("proxy: write upstream: %v", err)
-		return
+	// The router already answered 100-continue.
+	req.Header.Del("Expect")
+	// One stream per request, so no keep-alive upstream. An upgrade needs its
+	// Connection header intact.
+	if req.Header.Get("Upgrade") == "" {
+		req.Header.Set("Connection", "close")
+		req.Close = true
 	}
 
-	// public(stream) → upstream: any leftover from bufio + everything else.
+	// Request runs concurrently with the response: the upstream may answer
+	// before consuming the whole upload.
 	go func() {
-		defer func() {
-			if cw, ok := conn.(closeWriter); ok {
-				_ = cw.CloseWrite()
-			}
-		}()
-		if buffered := br.Buffered(); buffered > 0 {
-			peek, _ := br.Peek(buffered)
-			if len(peek) > 0 {
-				if _, err := conn.Write(peek); err != nil {
-					return
-				}
-				_, _ = br.Discard(len(peek))
-			}
+		if err := req.Write(conn); err != nil {
+			// The upstream may still have sent a response worth relaying.
+			return
 		}
-		_, _ = io.Copy(conn, stream)
+		// Upgraded traffic, plus whatever br buffered. EOF means the router is
+		// done with this stream (e.g. the caller left): release the upstream.
+		_, _ = io.Copy(conn, br)
+		_ = conn.Close()
+		_ = stream.SetWriteDeadline(time.Unix(1, 0))
 	}()
-	// upstream → public(stream): response (and any frames after upgrade).
 	_, _ = io.Copy(stream, conn)
 }
-
-type closeWriter interface{ CloseWrite() error }
 
 func defaultPort(scheme string) string {
 	switch scheme {

@@ -18,6 +18,8 @@
 //	-server     router control addr (AXR_SERVER, default localhost:7000)
 //	-token      auth token         (AXR_TOKEN, required)
 //	-service    desired service    (AXR_SERVICE, required for wildcard tokens)
+//	-wildcard   publish in the router's wildcard zone (AXR_WILDCARD)
+//	-tls        encrypt the control connection (AXR_TLS)
 //	-host-rewrite  rewrite Host: to the target's host (default: keep public Host)
 //	-env        path to .env file to load before reading env (optional)
 //	-version    print version + exit
@@ -69,6 +71,8 @@ func main() {
 		server      = flag.String("server", envOr("AXR_SERVER", "localhost:7000"), "router control address host:port (AXR_SERVER)")
 		token       = flag.String("token", os.Getenv("AXR_TOKEN"), "auth token (AXR_TOKEN)")
 		service     = flag.String("service", os.Getenv("AXR_SERVICE"), "desired service name; required for wildcard tokens (AXR_SERVICE)")
+		wildcard    = flag.Bool("wildcard", envBool("AXR_WILDCARD"), "publish in the router's wildcard zone, e.g. <service>.wc.<base> (AXR_WILDCARD)")
+		useTLS      = flag.Bool("tls", envBool("AXR_TLS"), "encrypt the control connection; needs TLS on the router (AXR_TLS)")
 		hostRewrite = flag.Bool("host-rewrite", false, "rewrite Host: header to the target's host (default: keep the public Host)")
 		envFile     = flag.String("env", "", "load this .env file before reading env vars (optional)")
 		showVersion = flag.Bool("version", false, "print version and exit")
@@ -96,6 +100,12 @@ func main() {
 		if !flagPassed("service") {
 			*service = os.Getenv("AXR_SERVICE")
 		}
+		if !flagPassed("wildcard") {
+			*wildcard = envBool("AXR_WILDCARD")
+		}
+		if !flagPassed("tls") {
+			*useTLS = envBool("AXR_TLS")
+		}
 	}
 
 	args := flag.Args()
@@ -117,6 +127,8 @@ func main() {
 		ServerAddr: *server,
 		Token:      *token,
 		Service:    *service,
+		Wildcard:   *wildcard,
+		TLS:        *useTLS,
 	}, target)
 	if err != nil {
 		log.Fatalf("axr: %v", err)
@@ -168,6 +180,15 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// envBool reports whether k holds a true value (1, true, yes, on).
+func envBool(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // flagPassed reports whether a flag was explicitly set on the CLI (as

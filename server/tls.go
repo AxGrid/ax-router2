@@ -42,10 +42,13 @@ func buildTLS(c *Config, reg *Registry) (cfg *tls.Config, mgr *autocert.Manager,
 		}
 		return m.TLSConfig(), m, nil, nil
 	case TLSDNS:
-		d, tlsCfg, err := newDNSACME(c)
+		d, tlsCfg, err := newDNSACME(c, reg)
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		// certmagic only advertises acme-tls/1; without these every client
+		// that sends ALPN (i.e. every browser) fails the handshake.
+		tlsCfg.NextProtos = append([]string{"h2", "http/1.1"}, tlsCfg.NextProtos...)
 		return tlsCfg, nil, d, nil
 	default:
 		return nil, nil, nil, fmt.Errorf("unknown TLS mode %q", c.TLS.Mode)

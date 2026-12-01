@@ -34,7 +34,13 @@ Use `AskUserQuestion` with these questions (drop ones already answered):
 4. **Service name** — subdomain label under the router's base domain.
    Required when the token is a wildcard (`*`); ignored when bound.
    Validate against `^[a-z0-9][a-z0-9-]{0,30}$` before continuing.
-5. **(Proxy mode only) Target URL** — `http://localhost:8080` /
+5. **Wildcard zone** (optional) — publish at `<service>.wc.<router-base>`
+   behind one shared certificate instead of `<service>.<router-base>` with its
+   own. Needs `AXR_TLS_WILDCARD=true` on the router; default is off.
+6. **Control TLS** (optional) — encrypts the token and all traffic to the
+   router. Recommend it whenever the router serves HTTPS itself and
+   `ServerAddr` uses its domain name; needs router ≥ 0.2.0.
+7. **(Proxy mode only) Target URL** — `http://localhost:8080` /
    `https://internal.svc:8443` / `ws://…`. Both schemes work; the client
    chooses TLS based on `https://` or `wss://`.
 
@@ -64,6 +70,10 @@ If unsure which layout applies, ask the user with two clear options
 ```sh
 go get github.com/axgrid/ax-router2/client@latest
 ```
+
+`Wildcard`, `TLS` and `TLSConfig` need client **0.2.0** or newer
+(`client.Version`). If they don't compile, the project has an older version
+pinned: re-run the command above.
 
 If `go.mod` doesn't exist, run `go mod init <module-path>` first; ask the
 user for the module path if it's not obvious from the directory name or
@@ -108,6 +118,8 @@ func main() {
 		ServerAddr: env("AXR_SERVER", "<router-host>:7000"),
 		Token:      mustEnv("AXR_TOKEN"),
 		Service:    env("AXR_SERVICE", "<service-name>"),
+		Wildcard:   os.Getenv("AXR_WILDCARD") == "true", // <service>.wc.<base>
+		TLS:        os.Getenv("AXR_TLS") == "true",      // encrypt the control connection
 	}, mux)
 	if err != nil {
 		log.Fatal(err)
@@ -156,6 +168,8 @@ func main() {
 		ServerAddr: env("AXR_SERVER", "<router-host>:7000"),
 		Token:      mustEnv("AXR_TOKEN"),
 		Service:    env("AXR_SERVICE", "<service-name>"),
+		Wildcard:   os.Getenv("AXR_WILDCARD") == "true", // <service>.wc.<base>
+		TLS:        os.Getenv("AXR_TLS") == "true",      // encrypt the control connection
 	}, env("AXR_TARGET", "http://localhost:8080"))
 	if err != nil {
 		log.Fatal(err)
@@ -211,6 +225,8 @@ rc, err := client.NewHandler(client.Config{
 	ServerAddr: env("AXR_SERVER", "router.example.com:7000"),
 	Token:      mustEnv("AXR_TOKEN"),
 	Service:    env("AXR_SERVICE", "<service-name>"),
+	Wildcard:   os.Getenv("AXR_WILDCARD") == "true",
+	TLS:        os.Getenv("AXR_TLS") == "true",
 }, mux)
 if err != nil {
 	log.Fatal(err)
@@ -236,8 +252,10 @@ After writing the file(s):
 
 ### 6 · Tell the user how to verify it worked
 
-Once running, the service is reachable at `https://<service>.<router-base>`
-and any subdomain underneath. The router operator's dashboard at the apex
+The client logs its public host on connect (`host="…"`). It is
+`https://<service>.<router-base>` (plus any subdomain underneath, if the router
+has certificates for them), or `https://<service>.wc.<router-base>` with
+`Wildcard` — the operator may have chosen another zone, so trust the log. The router operator's dashboard at the apex
 (e.g. `router.example.com`) will show the new connection within ~1 second.
 
 ## Reference: full Config
@@ -247,6 +265,9 @@ type Config struct {
 	ServerAddr   string        // host:port of the router's control TCP listener
 	Token        string        // credential
 	Service      string        // desired service name (required for wildcard tokens)
+	Wildcard     bool          // publish at <service>.wc.<base> (router needs AXR_TLS_WILDCARD)
+	TLS          bool          // encrypt the control connection
+	TLSConfig    *tls.Config   // optional; custom CA etc. for the control connection
 	ReconnectMin time.Duration // backoff floor on reconnect; default 500ms
 	ReconnectMax time.Duration // backoff ceiling on reconnect; default 15s
 	Logger       *log.Logger   // optional; default log.Default()
@@ -255,7 +276,7 @@ type Config struct {
 
 The library handles dial-and-handshake, yamux multiplexing, automatic
 reconnect with exponential backoff, and per-stream HTTP serving. The user
-only configures the four fields above and provides either an
+only configures the fields above and provides either an
 `http.Handler` or a target URL.
 
 ## Edge cases to handle
@@ -270,6 +291,17 @@ only configures the four fields above and provides either an
 * **Service name collisions.** Last-writer-wins on the server; an old
   client is closed when a new one with the same service name connects.
   No client-side handling required.
+* **Wildcard zone.** Covers one label: `api.foo.wc.<base>` has no valid
+  certificate. `foo` and `foo.wc` are separate slots, so a regular and a
+  wildcard client may run side by side. `Run` returns
+  `client.ErrWildcardUnsupported` if the router is older than 0.2.0.
+* **Two kinds of wildcard.** A wildcard *token* (`*`) may claim any service
+  name; the `Wildcard` *option* picks the certificate zone. They are
+  unrelated and combine freely.
+* **Caller address.** `r.RemoteAddr` is the router. Read `X-Forwarded-For`,
+  `X-Forwarded-Proto` and `X-Forwarded-Host` (router ≥ 0.2.0).
+* **Caller disconnects.** In handler mode `r.Context()` is cancelled when the
+  caller goes away, so SSE and long-poll handlers should select on it.
 * **Token rotation.** The control connection re-handshakes on every
   reconnect, so updating `AXR_TOKEN` via env + restart is enough.
 

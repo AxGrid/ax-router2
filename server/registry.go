@@ -135,6 +135,21 @@ func (r *Registry) HasService(service string) bool {
 	return ok
 }
 
+// CloseIf terminates the sessions matching cond.
+func (r *Registry) CloseIf(cond func(*Session) bool) {
+	r.mu.Lock()
+	var sess []*Session
+	for _, s := range r.sessions {
+		if cond(s) {
+			sess = append(sess, s)
+		}
+	}
+	r.mu.Unlock()
+	for _, s := range sess {
+		s.Close()
+	}
+}
+
 // CloseAll terminates every active session.
 func (r *Registry) CloseAll() {
 	r.mu.Lock()

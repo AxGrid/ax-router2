@@ -44,6 +44,7 @@ type certIssuer struct {
 
 	autocertMgr *autocert.Manager
 	dnsCfg      *certmagic.Config
+	covered     func(host string) bool // optional, dns mode
 
 	// Issuance timeout per host. Defaults to 5 minutes.
 	timeout time.Duration
@@ -113,10 +114,21 @@ func (c *certIssuer) defaultIssue(ctx context.Context, host string) error {
 		// challenge if the cert is not in cache yet. autocert manages its
 		// own internal timeouts; ctx is unused here.
 		_ = ctx
-		hello := &tls.ClientHelloInfo{ServerName: host}
+		// Offer ECDSA: autocert keeps separate RSA and ECDSA certs, and
+		// browsers need the latter.
+		hello := &tls.ClientHelloInfo{
+			ServerName:       host,
+			SignatureSchemes: []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+			SupportedCurves:  []tls.CurveID{tls.CurveP256},
+			CipherSuites:     []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+		}
 		_, err := c.autocertMgr.GetCertificate(hello)
 		return err
 	case c.dnsCfg != nil:
+		// An explicit wildcard may already cover this host.
+		if c.covered != nil && c.covered(host) {
+			return nil
+		}
 		return c.dnsCfg.ManageSync(ctx, []string{host})
 	default:
 		return fmt.Errorf("no cert manager configured")
@@ -183,6 +195,7 @@ func (c *certIssuer) renderIssuingPage(w http.ResponseWriter, r *http.Request, h
 		}, http.StatusServiceUnavailable)
 		return true
 	case IssuanceError:
+		c.retryAfterCooldown(state)
 		writeIssuingPage(w, issuingPageData{
 			Host:    host,
 			Errored: true,
@@ -191,6 +204,18 @@ func (c *certIssuer) renderIssuingPage(w http.ResponseWriter, r *http.Request, h
 		return true
 	}
 	return false
+}
+
+// issueRetryCooldown stays under Let's Encrypt's limit of 5 failed validations
+// per host per hour.
+const issueRetryCooldown = 15 * time.Minute
+
+// retryAfterCooldown restarts a failed issuance, so a transient ACME or DNS
+// problem doesn't block the service until its client reconnects.
+func (c *certIssuer) retryAfterCooldown(s IssuanceState) {
+	if c.issueFn != nil && s.DoneAtMs > 0 && time.Since(time.UnixMilli(s.DoneAtMs)) > issueRetryCooldown {
+		c.Issue(s.Host)
+	}
 }
 
 func writeIssuingPage(w http.ResponseWriter, data issuingPageData, status int) {

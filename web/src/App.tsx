@@ -140,7 +140,7 @@ export default function App() {
               key={s.service}
               svc={s}
               now={state.nowMs}
-              cert={state.certs?.[`${s.service}.${state.baseDomain}`]}
+              cert={state.certs?.[s.service] ?? state.certs?.[`${s.service}.${state.baseDomain}`]}
             />
           ))}
         </div>

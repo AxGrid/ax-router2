@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -27,6 +28,8 @@ type tokenStore struct {
 	path       string
 	lastReload time.Time
 	lastErr    string
+
+	onReload func() // called after a successful reload; may be nil
 }
 
 func newTokenStore(inline map[string]string, path string) *tokenStore {
@@ -36,9 +39,6 @@ func newTokenStore(inline map[string]string, path string) *tokenStore {
 		path:   path,
 	}
 	if path != "" {
-		// Initial file read happens already in LoadConfig via readTokensFile —
-		// but inline contained the merged result. Split them out: re-read the
-		// file fresh here so reload semantics work.
 		_ = t.reload()
 	}
 	return t
@@ -97,6 +97,9 @@ func (s *tokenStore) reload() error {
 	s.lastReload = time.Now()
 	s.lastErr = ""
 	s.mu.Unlock()
+	if s.onReload != nil {
+		s.onReload()
+	}
 	return nil
 }
 
@@ -115,7 +118,9 @@ func (s *tokenStore) watch(ctx context.Context) {
 			log.Printf("token watcher: fsnotify init failed: %v", err)
 		} else {
 			defer w.Close()
-			if err := w.Add(s.path); err != nil {
+			// Watch the directory: editors and deploy tools replace the file
+			// by rename, which would silently drop a watch on the file itself.
+			if err := w.Add(filepath.Dir(s.path)); err != nil {
 				log.Printf("token watcher: cannot watch %q: %v", s.path, err)
 			} else {
 				fsEvents = w.Events
@@ -146,6 +151,10 @@ func (s *tokenStore) watch(ctx context.Context) {
 		case ev, ok := <-fsEvents:
 			if !ok {
 				return
+			}
+			name := filepath.Base(ev.Name)
+			if name != filepath.Base(s.path) && name != "..data" { // ..data: k8s mounts
+				continue
 			}
 			if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) != 0 {
 				trigger()

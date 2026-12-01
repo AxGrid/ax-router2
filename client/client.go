@@ -12,6 +12,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +38,19 @@ type Config struct {
 	// transparently takes over.
 	Service string
 
+	// Wildcard — publish the service in the router's wildcard zone
+	// (https://<service>.wc.<base> by default), which shares one certificate,
+	// instead of https://<service>.<base>. The server must have
+	// AXR_TLS_WILDCARD enabled. Run returns ErrWildcardUnsupported if the
+	// server is too old to know about it.
+	Wildcard bool
+
+	// TLS — encrypt the control connection (token and all traffic). Needs a
+	// server with AXR_TLS_MODE other than off and ServerAddr's host covered by
+	// its certificate. TLSConfig optionally customizes verification.
+	TLS       bool
+	TLSConfig *tls.Config
+
 	// ReconnectMin / ReconnectMax — backoff window for reconnect after the
 	// control connection drops. Zero values use sensible defaults.
 	ReconnectMin time.Duration
@@ -51,6 +65,10 @@ type Config struct {
 type streamHandler interface {
 	Serve(stream net.Conn)
 }
+
+// ErrWildcardUnsupported is returned by Run when Config.Wildcard is set but the
+// server ignored it. Retrying would keep claiming the regular service slot.
+var ErrWildcardUnsupported = errors.New("server does not support the wildcard zone; upgrade ax-router")
 
 // Client is the long-running router-client. Use NewHandler or NewProxy.
 type Client struct {
@@ -86,9 +104,17 @@ func (c *Client) Run(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		started := time.Now()
 		err := c.runOnce(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, ErrWildcardUnsupported) {
+			return err
+		}
+		// A session that outlived the longest backoff was healthy: start over.
+		if time.Since(started) > c.cfg.ReconnectMax {
+			backoff = c.cfg.ReconnectMin
 		}
 		if err != nil {
 			c.log.Printf("ax-router-client: %v (reconnect in %s)", err, backoff)
@@ -113,7 +139,22 @@ func (c *Client) runOnce(ctx context.Context) error {
 	}
 	// Handshake.
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := protocol.WriteHello(conn, protocol.Hello{Token: c.cfg.Token, Service: c.cfg.Service}); err != nil {
+	if c.cfg.TLS {
+		tc := &tls.Config{MinVersion: tls.VersionTLS12}
+		if c.cfg.TLSConfig != nil {
+			tc = c.cfg.TLSConfig.Clone()
+		}
+		if tc.ServerName == "" {
+			tc.ServerName, _, _ = net.SplitHostPort(c.cfg.ServerAddr)
+		}
+		tconn := tls.Client(conn, tc)
+		if err := tconn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("tls handshake: %w", err)
+		}
+		conn = tconn
+	}
+	if err := protocol.WriteHello(conn, protocol.Hello{Token: c.cfg.Token, Service: c.cfg.Service, Wildcard: c.cfg.Wildcard, Version: Version}); err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("write hello: %w", err)
 	}
@@ -126,8 +167,12 @@ func (c *Client) runOnce(ctx context.Context) error {
 		_ = conn.Close()
 		return fmt.Errorf("server rejected: status=%d msg=%q", status, ack.Error)
 	}
+	if c.cfg.Wildcard && !ack.Wildcard {
+		_ = conn.Close()
+		return ErrWildcardUnsupported
+	}
 	_ = conn.SetDeadline(time.Time{})
-	c.log.Printf("ax-router-client: connected to %s as service=%q", c.cfg.ServerAddr, ack.Service)
+	c.log.Printf("ax-router-client: connected to %s as service=%q host=%q", c.cfg.ServerAddr, ack.Service, ack.Host)
 
 	// yamux server side — we Accept streams that the public server opens.
 	cfg := yamux.DefaultConfig()
@@ -139,10 +184,8 @@ func (c *Client) runOnce(ctx context.Context) error {
 	}
 
 	// Cancel when ctx is done — closes mux which makes Accept return.
-	go func() {
-		<-ctx.Done()
-		_ = mux.Close()
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = mux.Close() })
+	defer stop()
 
 	for {
 		stream, err := mux.AcceptStream()

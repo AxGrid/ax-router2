@@ -53,6 +53,11 @@ type Config struct {
 	// TLS listener is also active (AXR_PUBLIC_TLS_ADDR + a non-off TLS mode).
 	HTTPSRedirect bool
 
+	// TrustForwarded — keep X-Forwarded-* sent by the caller and append to
+	// them. Enable only behind a proxy that sets them; otherwise callers could
+	// spoof their address.
+	TrustForwarded bool
+
 	// TLS settings.
 	TLS TLSConfig
 }
@@ -81,11 +86,16 @@ type TLSConfig struct {
 
 	// Mode=dns. DNS-01 challenges via a libdns provider; supports wildcards
 	// AND on-demand issuance for any depth of subdomain under BaseDomain.
-	DNSProvider     string   // "digitalocean" (currently the only one)
+	DNSProvider     string // "digitalocean" (currently the only one)
 	DNSEmail        string
 	DNSCache        string   // directory
 	DNSManagedHosts []string // explicit list to pre-issue (e.g. "*.router.com,router.com"); empty = on-demand only
 	DNSStaging      bool     // use Let's Encrypt staging
+	// Wildcard (AXR_TLS_WILDCARD) additionally publishes clients that ask for
+	// it at "<service>.<WildcardDomain>", sharing one wildcard cert. Works
+	// alongside any Mode except off; uses the DNS* settings above.
+	Wildcard       bool
+	WildcardDomain string // AXR_WILDCARD_DOMAIN, default "wc.<BaseDomain>"
 	// Provider-specific creds; populated from env, e.g. DIGITALOCEAN_TOKEN.
 	DigitalOceanToken string
 }
@@ -103,6 +113,7 @@ func LoadConfig() (*Config, error) {
 		AdminUser:      env("AXR_ADMIN_USER", ""),
 		AdminPass:      env("AXR_ADMIN_PASS", ""),
 		HTTPSRedirect:  envBool("AXR_HTTPS_REDIRECT", false),
+		TrustForwarded: envBool("AXR_TRUST_FORWARDED", false),
 		TLS: TLSConfig{
 			Mode:              TLSMode(strings.ToLower(env("AXR_TLS_MODE", "off"))),
 			CertFile:          env("AXR_TLS_CERT_FILE", ""),
@@ -115,6 +126,8 @@ func LoadConfig() (*Config, error) {
 			DNSCache:          env("AXR_ACME_CACHE", "./acme-cache"),
 			DNSManagedHosts:   splitCSV(env("AXR_ACME_DOMAINS", "")),
 			DNSStaging:        envBool("AXR_ACME_STAGING", false),
+			Wildcard:          envBool("AXR_TLS_WILDCARD", false),
+			WildcardDomain:    env("AXR_WILDCARD_DOMAIN", ""),
 			DigitalOceanToken: env("DIGITALOCEAN_TOKEN", env("DO_AUTH_TOKEN", "")),
 		},
 	}
@@ -137,12 +150,15 @@ func LoadConfig() (*Config, error) {
 			c.Tokens[pair[:i]] = strings.ToLower(strings.TrimSpace(pair[i+1:]))
 		}
 	}
+	fileTokens := map[string]string{}
 	if c.TokensFile != "" {
-		if err := readTokensFile(c.TokensFile, c.Tokens); err != nil {
+		// Only validated here. tokenStore owns file tokens; merging them into
+		// c.Tokens would keep them valid after removal from the file.
+		if err := readTokensFile(c.TokensFile, fileTokens); err != nil {
 			return nil, err
 		}
 	}
-	if len(c.Tokens) == 0 {
+	if len(c.Tokens)+len(fileTokens) == 0 {
 		return nil, fmt.Errorf("no tokens configured (set AXR_TOKENS or AXR_TOKENS_FILE)")
 	}
 
@@ -158,27 +174,34 @@ func LoadConfig() (*Config, error) {
 		// handles "<service>.<base>" automatically once a client registers.
 		// An empty list is valid and common.
 	case TLSDNS:
-		if c.TLS.DNSProvider == "" {
-			return nil, fmt.Errorf("AXR_TLS_MODE=dns requires AXR_DNS_PROVIDER")
-		}
-		switch c.TLS.DNSProvider {
-		case "digitalocean":
-			if c.TLS.DigitalOceanToken == "" {
-				return nil, fmt.Errorf("DIGITALOCEAN_TOKEN is required for AXR_DNS_PROVIDER=digitalocean")
-			}
-		default:
-			return nil, fmt.Errorf("unsupported AXR_DNS_PROVIDER=%q (currently: digitalocean)", c.TLS.DNSProvider)
+		if err := c.validateDNSProvider("AXR_TLS_MODE=dns"); err != nil {
+			return nil, err
 		}
 	default:
 		return nil, fmt.Errorf("unknown AXR_TLS_MODE=%q", c.TLS.Mode)
+	}
+	if err := c.validateWildcard(); err != nil {
+		return nil, err
 	}
 
 	return c, nil
 }
 
-// readTokensFile reads JSON {"token":"service_or_star"} into m, replacing any
-// previous file-derived entries. (Inline AXR_TOKENS entries are merged in
-// LoadConfig and survive reloads.)
+func (c *Config) validateDNSProvider(setting string) error {
+	switch c.TLS.DNSProvider {
+	case "":
+		return fmt.Errorf("%s requires AXR_DNS_PROVIDER", setting)
+	case "digitalocean":
+		if c.TLS.DigitalOceanToken == "" {
+			return fmt.Errorf("DIGITALOCEAN_TOKEN is required for AXR_DNS_PROVIDER=digitalocean")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported AXR_DNS_PROVIDER=%q (currently: digitalocean)", c.TLS.DNSProvider)
+	}
+}
+
+// readTokensFile reads JSON {"token":"service_or_star"} into m.
 func readTokensFile(path string, m map[string]string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {

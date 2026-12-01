@@ -12,7 +12,8 @@ import (
 // Session is one connected router-client. Streams are opened by the public
 // server side and read by the client side.
 type Session struct {
-	Service string
+	Service string // registry key; see Server.serviceKey
+	Name    string // bare service name, as bound to the token
 	Token   string
 	Remote  string // peer addr, for logging
 	Stats   *Stats // never nil; set by the registry on Register

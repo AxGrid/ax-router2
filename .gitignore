@@ -12,6 +12,8 @@
 
 # Local config / runtime caches
 .env
+.env.*
+!.env.example
 /tokens.json
 /autocert-cache/
 /acme-cache/

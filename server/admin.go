@@ -21,6 +21,7 @@ type adminHandler struct {
 	registry  *Registry
 	tokens    *tokenStore
 	certs     *certIssuer
+	wildcard  *wildcardZone
 	cfg       *Config
 	startedAt time.Time
 
@@ -28,7 +29,7 @@ type adminHandler struct {
 	staticFS http.Handler
 }
 
-func newAdminHandler(cfg *Config, reg *Registry, tok *tokenStore, certs *certIssuer) (*adminHandler, error) {
+func newAdminHandler(cfg *Config, reg *Registry, tok *tokenStore, certs *certIssuer, wildcard *wildcardZone) (*adminHandler, error) {
 	sub, err := fs.Sub(web.FS, "dist")
 	if err != nil {
 		return nil, err
@@ -37,6 +38,7 @@ func newAdminHandler(cfg *Config, reg *Registry, tok *tokenStore, certs *certIss
 		registry:  reg,
 		tokens:    tok,
 		certs:     certs,
+		wildcard:  wildcard,
 		cfg:       cfg,
 		startedAt: time.Now(),
 		staticFS:  http.FileServer(http.FS(sub)),
@@ -139,6 +141,20 @@ func (a *adminHandler) snapshot() State {
 	}
 	if a.certs != nil {
 		st.Certs = a.certs.SnapshotAll()
+	}
+	if a.wildcard != nil {
+		if st.Certs == nil {
+			st.Certs = map[string]IssuanceState{}
+		}
+		// The dashboard looks certs up by service; wildcard-zone services are
+		// named by their full host.
+		cert := a.wildcard.certs.Status(a.wildcard.certName())
+		st.Certs[cert.Host] = cert
+		for _, svc := range st.Services {
+			if a.wildcard.contains(svc.Service) {
+				st.Certs[svc.Service] = cert
+			}
+		}
 	}
 	if !last.IsZero() {
 		st.TokensReload = last.UnixMilli()

@@ -99,6 +99,9 @@ Every setting lives in `.env`. The full list is documented in
 | `AXR_TOKENS_FILE` | JSON `{token:service}`. Hot-reloaded on change or `SIGHUP`. |
 | `AXR_ADMIN_USER` / `AXR_ADMIN_PASS` | Optional basic auth on the dashboard. |
 | `AXR_TLS_MODE` | `off` / `file` / `autocert` / `dns`. |
+| `AXR_TRUST_FORWARDED` | `true` = keep callers' `X-Forwarded-*`. Only behind a trusted proxy. |
+| `AXR_TLS_WILDCARD` | `true` = also serve a wildcard zone with one shared cert. See [Wildcard zone](#wildcard-zone). |
+| `AXR_WILDCARD_DOMAIN` | The wildcard zone (default `wc.<AXR_BASE_DOMAIN>`). |
 | `AXR_HTTPS_REDIRECT` | `true` to 301 plain HTTP → HTTPS (ACME challenges + cert-issuance page are auto-exempted). |
 
 ## Routing
@@ -135,7 +138,21 @@ AXR_TOKENS=admin:*,web-token:web
 ```
 
 Tokens loaded from `AXR_TOKENS_FILE` are hot-reloadable: edit the file or
-send `SIGHUP` to the process. Inline `AXR_TOKENS` entries are not reloaded.
+send `SIGHUP` to the process. Removing a token also disconnects clients using
+it. Inline `AXR_TOKENS` entries are not reloaded.
+
+### Encrypting the control connection
+
+The control port accepts TLS and plaintext side by side. Set `TLS: true` in
+`client.Config` (or `axr -tls`) to encrypt the token and all traffic; plaintext
+is the default for compatibility. The client verifies the router's certificate
+against the host in `ServerAddr`.
+
+## Forwarded headers
+
+Services receive `X-Forwarded-For`, `X-Forwarded-Proto` and
+`X-Forwarded-Host`. Values sent by the caller are replaced unless
+`AXR_TRUST_FORWARDED=true`.
 
 ## Client modes
 
@@ -219,6 +236,8 @@ Flags (each also reads an `AXR_…` env var):
 | `-server` | `AXR_SERVER` | Router control address `host:port` (default `localhost:7000`). |
 | `-token` | `AXR_TOKEN` | Auth token. Required. |
 | `-service` | `AXR_SERVICE` | Desired service name. Required for wildcard (`*`) tokens; ignored for service-bound tokens. |
+| `-tls` | `AXR_TLS` | Encrypt the control connection. Needs `AXR_TLS_MODE` other than `off` on the router. |
+| `-wildcard` | `AXR_WILDCARD` | Publish in the wildcard zone (`<service>.wc.<base>`). Needs `AXR_TLS_WILDCARD` on the server. |
 | `-host-rewrite` | — | Rewrite `Host:` to the target's host. Default keeps the public Host so the app sees its real name. |
 | `-env` | — | Load a `.env` file before reading env vars. |
 | `-version` | — | Print version and exit. |
@@ -289,8 +308,8 @@ auto-refreshing every 2s, with elapsed timer). When issuance finishes the
 next request flows through normally.
 
 Failure mode: if ACME returns an error (e.g. rate limit, DNS misconfig),
-the page switches to an error variant showing the underlying message until
-the operator intervenes. Cert status (`pending` / `ready` / `error`) is
+the page switches to an error variant showing the underlying message;
+issuance is retried on a later visit, at most every 15 minutes. Cert status (`pending` / `ready` / `error`) is
 also shown on the dashboard as a small pill on each service card.
 
 The autocert host policy is dynamic: `<service>.<base>` is allowed as soon
@@ -302,6 +321,39 @@ remain whitelisted independently.
 > `<service>.<base>` host gets a cert, not deeper subdomains
 > (`api.<service>.<base>`). For the full multi-level wildcard story see the
 > next section.
+
+## Wildcard zone
+
+With `AXR_TLS_WILDCARD=true` the server obtains one `*.wc.router.com`
+certificate at startup. Clients that opt in are published under it; all other
+services keep their `<service>.router.com` host and their own cert.
+
+| Client | Public host | Certificate |
+|---|---|---|
+| default | `foo.router.com` | per service, as before |
+| `Wildcard: true` / `axr -wildcard` | `foo.wc.router.com` | shared wildcard |
+
+```bash
+# server
+AXR_TLS_MODE=autocert            # unchanged
+AXR_TLS_WILDCARD=true
+AXR_WILDCARD_DOMAIN=wc.router.com   # optional, this is the default
+AXR_DNS_PROVIDER=digitalocean
+DIGITALOCEAN_TOKEN=dop_v1_…      # DNS write access
+AXR_ACME_EMAIL=ops@yourcompany.com
+
+# client
+axr -wildcard -server=router.com:7000 -token=<token> -service=foo 8080
+```
+
+* Add an explicit `*.wc.router.com` A record. A bare `*.router.com` record
+  stops matching names under `wc` while the ACME challenge record
+  `_acme-challenge.wc.router.com` exists.
+* The zone covers one label: `api.foo.wc.router.com` has no valid cert.
+* The same service name may be held by a regular and a wildcard client at once.
+* The zone's own label (`wc`) becomes a reserved service name.
+* On first start, HTTPS for the zone is unavailable until the cert is issued.
+  Failures are retried automatically and shown on the dashboard.
 
 ## Wildcard certificate
 
@@ -361,9 +413,8 @@ transparently:
   pre-issued and used for any single-label subdomain.
 * For deeper subdomains (`api.foo.router.com`), certmagic's **on-demand**
   mode kicks in: a cert is issued lazily on the first TLS handshake for
-  that exact name. The on-demand whitelist is hard-coded to names ending
-  in `.<AXR_BASE_DOMAIN>` (or the apex itself), so the server cannot be
-  abused as an open ACME proxy.
+  that exact name. On-demand issuance is limited to the apex and to
+  hosts of services that have registered.
 
 ### Quotas
 

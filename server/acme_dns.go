@@ -21,55 +21,46 @@ import (
 //     multi-level subdomains like "api.foo.router.com" that a single
 //     wildcard cert cannot.
 //
-// The on-demand decision function whitelists hosts ending in
-// ".<BaseDomain>" (or equal to BaseDomain) to avoid being weaponized to
-// issue arbitrary certs.
+// On-demand issuance is limited to BaseDomain itself and hosts of services
+// that have registered, to avoid being weaponized to issue arbitrary certs.
 type dnsACME struct {
-	cfg     *certmagic.Config
-	managed []string
-	tlsCfg  *tls.Config
+	// cfg serves handshakes and issues on demand. managedCfg shares its cache
+	// and issuer but has no OnDemand, which would turn explicit management and
+	// background renewal into no-ops.
+	cfg        *certmagic.Config
+	managedCfg *certmagic.Config
+	cache      *certmagic.Cache
+	managed    []string
 
 	startOnce sync.Once
 }
 
-func newDNSACME(c *Config) (*dnsACME, *tls.Config, error) {
+func newDNSACME(c *Config, reg *Registry) (*dnsACME, *tls.Config, error) {
 	provider, err := buildLibdnsProvider(c)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	storage := &certmagic.FileStorage{Path: c.TLS.DNSCache}
+	var managedCfg *certmagic.Config
 	cache := certmagic.NewCache(certmagic.CacheOptions{
-		GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
-			return certmagic.NewDefault(), nil
+		GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) {
+			return managedCfg, nil
 		},
 	})
-	cmCfg := certmagic.New(cache, certmagic.Config{
-		Storage: storage,
-	})
-
-	caURL := certmagic.LetsEncryptProductionCA
-	if c.TLS.DNSStaging {
-		caURL = certmagic.LetsEncryptStagingCA
-	}
-
-	issuer := certmagic.NewACMEIssuer(cmCfg, certmagic.ACMEIssuer{
-		CA:     caURL,
-		Email:  c.TLS.DNSEmail,
-		Agreed: true,
-		DNS01Solver: &certmagic.DNS01Solver{
-			DNSManager: certmagic.DNSManager{
-				DNSProvider: provider,
-			},
-		},
-	})
-	cmCfg.Issuers = []certmagic.Issuer{issuer}
+	managedCfg = certmagic.New(cache, certmagic.Config{Storage: storage})
+	managedCfg.Issuers = []certmagic.Issuer{newDNSIssuer(c, managedCfg, provider)}
+	cmCfg := certmagic.New(cache, certmagic.Config{Storage: storage})
+	cmCfg.Issuers = []certmagic.Issuer{newDNSIssuer(c, cmCfg, provider)}
 
 	base := strings.ToLower(c.BaseDomain)
 	cmCfg.OnDemand = &certmagic.OnDemandConfig{
 		DecisionFunc: func(ctx context.Context, name string) error {
 			n := strings.ToLower(name)
-			if n == base || strings.HasSuffix(n, "."+base) {
+			// Gated on registered services so that probing made-up names
+			// can't burn the Let's Encrypt quota.
+			svc := extractService(n, base)
+			if n == base || svc == "www" || (svc != "" && reg.HasService(svc)) {
 				return nil
 			}
 			return fmt.Errorf("name %q not allowed by router base %q", name, base)
@@ -77,9 +68,10 @@ func newDNSACME(c *Config) (*dnsACME, *tls.Config, error) {
 	}
 
 	return &dnsACME{
-		cfg:     cmCfg,
-		managed: c.TLS.DNSManagedHosts,
-		tlsCfg:  cmCfg.TLSConfig(),
+		cfg:        cmCfg,
+		managedCfg: managedCfg,
+		cache:      cache,
+		managed:    c.TLS.DNSManagedHosts,
 	}, cmCfg.TLSConfig(), nil
 }
 
@@ -89,10 +81,34 @@ func (d *dnsACME) start(ctx context.Context) error {
 	var err error
 	d.startOnce.Do(func() {
 		if len(d.managed) > 0 {
-			err = d.cfg.ManageAsync(ctx, d.managed)
+			err = d.managedCfg.ManageAsync(ctx, d.managed)
 		}
 	})
 	return err
+}
+
+// covers reports whether a cached cert, wildcards included, can serve host.
+func (d *dnsACME) covers(host string) bool {
+	return len(d.cache.AllMatchingCertificates(host)) > 0
+}
+
+// newDNSIssuer builds the Let's Encrypt DNS-01 issuer for cmCfg.
+func newDNSIssuer(c *Config, cmCfg *certmagic.Config, provider certmagic.DNSProvider) certmagic.Issuer {
+	caURL := certmagic.LetsEncryptProductionCA
+	if c.TLS.DNSStaging {
+		caURL = certmagic.LetsEncryptStagingCA
+	}
+
+	return certmagic.NewACMEIssuer(cmCfg, certmagic.ACMEIssuer{
+		CA:     caURL,
+		Email:  c.TLS.DNSEmail,
+		Agreed: true,
+		DNS01Solver: &certmagic.DNS01Solver{
+			DNSManager: certmagic.DNSManager{
+				DNSProvider: provider,
+			},
+		},
+	})
 }
 
 // buildLibdnsProvider returns the libdns provider implementation matching

@@ -29,12 +29,18 @@ type Hello struct {
 	Token   string `json:"token"`
 	Service string `json:"service,omitempty"` // requested service name; required when token is wildcard ("*")
 	Version string `json:"version,omitempty"` // client lib version, informational
+	// Wildcard asks to be published in the server's wildcard zone.
+	Wildcard bool `json:"wildcard,omitempty"`
 }
 
 // Ack is the server's response to Hello.
 type Ack struct {
 	Service string `json:"service,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// Host is the public hostname the service is reachable at.
+	Host string `json:"host,omitempty"`
+	// Wildcard echoes Hello.Wildcard; servers predating it leave it false.
+	Wildcard bool `json:"wildcard,omitempty"`
 }
 
 // Status codes for Ack.
